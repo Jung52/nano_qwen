@@ -11,6 +11,11 @@ from torch import nn
 from nano_qwen.layers.linear import MergedColumnParallelLinear, RowParallelLinear
 from nano_qwen.layers.moe_grouped import grouped_experts
 from nano_qwen.utils.context import get_context
+from nano_qwen.utils.parallel_state import (
+    all_reduce_expert_parallel,
+    get_expert_parallel_rank,
+    get_expert_parallel_size,
+)
 
 if TYPE_CHECKING:
     from transformers import Qwen3_5MoeTextConfig
@@ -20,8 +25,22 @@ class Qwen3_5RoutedExperts(nn.Module):
     def __init__(self, num_experts: int, hidden_size: int, intermediate_size: int):
         super().__init__()
         self.num_experts = num_experts
-        self.gate_up_proj = nn.Parameter(torch.empty(num_experts, 2 * intermediate_size, hidden_size))
-        self.down_proj = nn.Parameter(torch.empty(num_experts, hidden_size, intermediate_size))
+        expert_parallel_size = get_expert_parallel_size()
+        expert_parallel_rank = get_expert_parallel_rank()
+        self.expert_parallel_size = expert_parallel_size
+        if num_experts % expert_parallel_size:
+            raise ValueError("num_experts must be divisible by expert_parallel_size")
+        if not 0 <= expert_parallel_rank < expert_parallel_size:
+            raise ValueError("expert_parallel_rank must be within expert_parallel_size")
+        experts_per_rank = num_experts // expert_parallel_size
+        first_expert = expert_parallel_rank * experts_per_rank
+        self.local_expert_ids = tuple(range(first_expert, first_expert + experts_per_rank))
+        self.gate_up_proj = nn.Parameter(
+            torch.empty(experts_per_rank, 2 * intermediate_size, hidden_size)
+        )
+        self.down_proj = nn.Parameter(
+            torch.empty(experts_per_rank, hidden_size, intermediate_size)
+        )
 
     def forward(
         self,
@@ -31,11 +50,16 @@ class Qwen3_5RoutedExperts(nn.Module):
     ) -> torch.Tensor:
         if (not get_context().is_prefill and hidden_states.is_cuda
                 and hidden_states.dtype == torch.bfloat16 and hidden_states.numel()):
-            return grouped_experts(
-                hidden_states.contiguous(), expert_ids, expert_weights,
+            local_ids, local_weights = self._local_routes(expert_ids, expert_weights)
+            output = grouped_experts(
+                hidden_states.contiguous(), local_ids, local_weights,
                 self.gate_up_proj, self.down_proj,
             )
-        return self.forward_eager(hidden_states, expert_ids, expert_weights)
+        else:
+            output = self._forward_eager_local(
+                hidden_states, expert_ids, expert_weights,
+            )
+        return all_reduce_expert_parallel(output)
 
     def forward_eager(
         self,
@@ -43,17 +67,39 @@ class Qwen3_5RoutedExperts(nn.Module):
         expert_ids: torch.Tensor,
         expert_weights: torch.Tensor,
     ) -> torch.Tensor:
+        output = self._forward_eager_local(hidden_states, expert_ids, expert_weights)
+        return all_reduce_expert_parallel(output)
+
+    def _forward_eager_local(
+        self,
+        hidden_states: torch.Tensor,
+        expert_ids: torch.Tensor,
+        expert_weights: torch.Tensor,
+    ) -> torch.Tensor:
         output = torch.zeros_like(hidden_states)
-        # [expert, top-k position, token row], so each dispatched row has a unique weight.
-        assignments = F.one_hot(expert_ids, num_classes=self.num_experts).permute(2, 1, 0)
-        active_experts = assignments.any(dim=(1, 2)).nonzero(as_tuple=True)[0].tolist()
-        for expert_id in active_experts:
-            topk_positions, token_rows = torch.where(assignments[expert_id])
-            gate, up = F.linear(hidden_states[token_rows], self.gate_up_proj[expert_id]).chunk(2, dim=-1)
-            expert_output = F.linear(F.silu(gate) * up, self.down_proj[expert_id])
+        for local_id, expert_id in enumerate(self.local_expert_ids):
+            token_rows, topk_positions = torch.where(expert_ids == expert_id)
+            if token_rows.numel() == 0:
+                continue
+            gate, up = F.linear(
+                hidden_states[token_rows], self.gate_up_proj[local_id],
+            ).chunk(2, dim=-1)
+            expert_output = F.linear(F.silu(gate) * up, self.down_proj[local_id])
             weights = expert_weights[token_rows, topk_positions, None]
             output.index_add_(0, token_rows, (expert_output * weights).to(output.dtype))
         return output
+
+    def _local_routes(
+        self,
+        expert_ids: torch.Tensor,
+        expert_weights: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        first_expert = self.local_expert_ids[0]
+        last_expert = first_expert + len(self.local_expert_ids)
+        is_local = (expert_ids >= first_expert) & (expert_ids < last_expert)
+        local_ids = (expert_ids - first_expert).masked_fill(~is_local, 0)
+        local_weights = expert_weights.masked_fill(~is_local, 0)
+        return local_ids, local_weights
 
 
 class Qwen3_5SharedExpert(nn.Module):

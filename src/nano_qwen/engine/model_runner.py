@@ -15,6 +15,11 @@ from nano_qwen.models.qwen3_5 import Qwen3_5ForCausalLM
 from nano_qwen.layers.linear import LinearBase
 from nano_qwen.utils.context import set_context, get_context, reset_context, BatchDescriptor
 from nano_qwen.utils.loader import load_model
+from nano_qwen.utils.parallel_state import (
+    clear_parallel_groups,
+    initialize_parallel_groups,
+    get_tensor_parallel_size,
+)
 from nano_qwen.utils.trace import trace_event
 
 from .async_output import AsyncModelOutput
@@ -85,7 +90,7 @@ class ModelRunner:
         hf_config = config.hf_config
         self.block_size = config.kvcache_block_size
         self.enforce_eager = config.enforce_eager
-        self.world_size = config.tensor_parallel_size
+        self.world_size = config.world_size
         self.rank = rank
         self.event = event
 
@@ -93,13 +98,21 @@ class ModelRunner:
         # after exit and makes a rerun within ~60s fail with EADDRINUSE.
         if port is None:
             port = find_free_port()
+        torch.cuda.set_device(rank)
         dist.init_process_group(
             "nccl",
             f"tcp://127.0.0.1:{port}",
             world_size=self.world_size,
             rank=rank,
         )
-        torch.cuda.set_device(rank)
+        try:
+            initialize_parallel_groups(
+                config.tensor_parallel_size,
+                config.expert_parallel_size,
+            )
+        except BaseException:
+            dist.destroy_process_group()
+            raise
         default_device = torch.get_default_device()
         default_dtype = torch.get_default_dtype()
         torch.set_default_dtype(hf_config.dtype)
@@ -111,6 +124,7 @@ class ModelRunner:
             self.model = None
             torch.set_default_device(default_device)
             torch.set_default_dtype(default_dtype)
+            clear_parallel_groups()
             dist.destroy_process_group()
             raise
         for module in self.model.modules():
@@ -192,6 +206,7 @@ class ModelRunner:
                 self.shm.unlink()
         torch.cuda.synchronize()
         if dist.is_initialized():
+            clear_parallel_groups()
             dist.destroy_process_group()
 
         # CUDA Graphs retain captured allocations through their Python
@@ -268,7 +283,7 @@ class ModelRunner:
         used = total - free
         peak = torch.cuda.memory_stats()["allocated_bytes.all.peak"]
         current = torch.cuda.memory_stats()["allocated_bytes.all.current"]
-        num_kv_heads = hf_config.num_key_value_heads // self.world_size
+        num_kv_heads = hf_config.num_key_value_heads // get_tensor_parallel_size()
         head_dim = getattr(hf_config, "head_dim", hf_config.hidden_size // hf_config.num_attention_heads)
 
         # Only full_attention layers hold K/V cache; GDN layers keep their own

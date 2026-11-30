@@ -56,7 +56,7 @@ class LLMEngine:
         # store; an ephemeral port avoids EADDRINUSE from the previous run's
         # socket lingering in TIME_WAIT.
         dist_port = find_free_port()
-        for rank in range(1, self.config.tensor_parallel_size):
+        for rank in range(1, self.config.world_size):
             event = ctx.Event()
             process = ctx.Process(
                 target=ModelRunner,
@@ -74,7 +74,7 @@ class LLMEngine:
             use_prefill_cudagraph,
         )
         self.tokenizer = AutoTokenizer.from_pretrained(
-            self.config.model,
+            self.config.tokenizer or self.config.config_model or self.config.model_dir,
             use_fast=True,
         )
         self.config.eos = self.tokenizer.eos_token_id

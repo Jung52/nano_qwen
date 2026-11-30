@@ -14,6 +14,7 @@ from nano_qwen.quantization.checkpoint import (
 
 _EXPERT_GATE_UP = ".mlp.experts.gate_up_proj"
 _EXPERT_DOWN = ".mlp.experts.down_proj"
+_SKIP_EXPERT_LOAD = object()
 
 
 def default_weight_loader(param: nn.Parameter, loaded_weight: torch.Tensor):
@@ -21,6 +22,11 @@ def default_weight_loader(param: nn.Parameter, loaded_weight: torch.Tensor):
 
 
 def load_model(model: nn.Module, path: str):
+    if os.path.isfile(path) and path.lower().endswith(".gguf"):
+        from nano_qwen.utils.gguf_loader import load_gguf_model
+
+        return load_gguf_model(model, path)
+
     quantized = False
     for module in model.modules():
         method = getattr(module, "quant_method", None)
@@ -70,6 +76,7 @@ def load_model(model: nn.Module, path: str):
 
 def _moe_checkpoint_spec(model, params):
     spec = checkpoint_spec(model)
+    modules = dict(model.named_modules())
     for name, param in params.items():
         if name.endswith(_EXPERT_GATE_UP):
             width = param.shape[1] // 2
@@ -81,11 +88,22 @@ def _moe_checkpoint_spec(model, params):
 
         del spec[name]
         prefix = name.rsplit(".", 1)[0]
-        for expert_id in range(param.shape[0]):
+        expert_module = modules[prefix]
+        local_experts = {
+            expert_id: local_id
+            for local_id, expert_id in enumerate(expert_module.local_expert_ids)
+        }
+        for expert_id in range(expert_module.num_experts):
             for projection, rows in projections:
-                index = (expert_id, rows)
+                local_id = local_experts.get(expert_id)
+                index = None if local_id is None else (local_id, rows)
                 key = f"{prefix}.{expert_id}.{projection}.weight"
-                spec[key] = (name, index, tuple(param[index].shape), param.dtype)
+                if name.endswith(_EXPERT_GATE_UP):
+                    shape = (width, *param.shape[2:])
+                else:
+                    shape = tuple(param.shape[1:])
+                shard = _SKIP_EXPERT_LOAD if index is None else index
+                spec[key] = (name, shard, shape, param.dtype)
     return spec
 
 
@@ -142,6 +160,8 @@ def _load_bf16_moe_model(model, params, path):
 
         for name, (checkpoint, raw_name) in entries.items():
             param_name, shard, _, _ = spec[name]
+            if shard is _SKIP_EXPERT_LOAD:
+                continue
             param = params[param_name]
             tensor = checkpoint.get_tensor(raw_name)
             if isinstance(shard, tuple):

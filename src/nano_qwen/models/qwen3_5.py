@@ -28,6 +28,11 @@ from nano_qwen.layers.rotary_embedding import InterleavedMRoPE
 from nano_qwen.quantization import QuantizationConfig
 from nano_qwen.quantization.fp8 import project_shared_fp8_input
 from nano_qwen.utils.context import get_context
+from nano_qwen.utils.parallel_state import (
+    get_tensor_parallel_global_rank,
+    get_tensor_parallel_group,
+    get_tensor_parallel_size,
+)
 
 if TYPE_CHECKING:
     from transformers import Qwen3_5MoeTextConfig, Qwen3_5TextConfig
@@ -76,7 +81,7 @@ class Qwen3_5Attention(nn.Module):
         super().__init__()
         del layer_idx  # Kept in the signature for parity with the HF model.
 
-        tp_size = dist.get_world_size()
+        tp_size = get_tensor_parallel_size()
         if config.num_attention_heads % tp_size:
             raise ValueError("num_attention_heads must be divisible by TP size")
         if config.num_key_value_heads % tp_size:
@@ -482,7 +487,12 @@ class Qwen3_5ForCausalLM(nn.Module):
             if self.lm_head.tp_rank == 0
             else None
         )
-        dist.gather(logits, gathered, dst=0)
+        dist.gather(
+            logits,
+            gathered,
+            dst=get_tensor_parallel_global_rank(0),
+            group=get_tensor_parallel_group(),
+        )
         return torch.cat(gathered, dim=-1) if gathered is not None else None
 
 

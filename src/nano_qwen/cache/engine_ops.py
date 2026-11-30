@@ -9,8 +9,12 @@ from .tensor_ops import prefill_to_cache as _tensor_prefill, resume_from_cache a
 
 def require_idle(engine):
     c = engine.config
-    if (c.tensor_parallel_size != 1 or c.async_scheduling or c.enable_prefix_cache):
-        raise ValueError("PD prototype requires TP=1, async_scheduling=False, enable_prefix_cache=False")
+    if (c.tensor_parallel_size != 1 or getattr(c, "expert_parallel_size", 1) != 1
+            or c.async_scheduling or c.enable_prefix_cache):
+        raise ValueError(
+            "PD prototype requires TP=1, EP=1, async_scheduling=False, "
+            "enable_prefix_cache=False"
+        )
     if (engine.batch_queue or not engine.scheduler.is_finished()
             or engine.scheduler.async_decode is not None):
         raise ValueError("PD prototype requires an idle engine with no in-flight work")

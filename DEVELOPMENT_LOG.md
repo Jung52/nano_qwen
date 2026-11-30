@@ -1,6 +1,6 @@
 # nano_qwen 开发日志
 
-记录截至 **2026-11-28，覆盖 main 通用推理路径与 `moe` 分支的 MoE 分阶段适配**。这是开发过程的复盘：为什么加入一个模块、实现后遇到了什么、哪些实验改变了原来的判断，以及目前还没有解决什么。README 保留项目介绍和入口，本文件保留过程。
+记录截至 **2026-11-30，覆盖 main 通用推理路径与 `moe` 分支的 MoE 分阶段适配**。这是开发过程的复盘：为什么加入一个模块、实现后遇到了什么、哪些实验改变了原来的判断，以及目前还没有解决什么。README 保留项目介绍和入口，本文件保留过程。
 
 ## 记录范围与读数口径
 
@@ -408,3 +408,15 @@ P 端把 KV/GDN 逐张量直接拷入 LMCache 0.5.6 L1 的共享 CPU tensor 池�
 | 下一步 | 先定位长 prefill 与 GDN state 的数值差异，再继续 PD 组合验收。 |
 
 实现见 [moe_grouped.py](src/nano_qwen/layers/moe_grouped.py)、[cuda_graph.py](src/nano_qwen/engine/cuda_graph.py) 和 [validate_qwen35_moe_engine.py](benchmarks/validate_qwen35_moe_engine.py)。单层 MLP 计时不代表整模吞吐。模型和原始 GPU 报告位于本机 D:/nano_qwen_pd_decode_batching/logs/qwen35-moe-step5/，模型权重由 Git 忽略。
+
+## 18. 2026-11-30：EP 拓扑、专家分片与 Qwen3.5 MoE GGUF 适配
+
+| 项目 | 内容 |
+| --- | --- |
+| 目标 | 建立 Qwen3.5 MoE 的专家并行前向基线，接入目标 35B-A3B 的 MXFP4 GGUF 文本权重。 |
+| 已完成 | 固定 2B MoE 的 checkpoint、输入 token、batch 与 prefill 分块配置。拆分 TP 与 EP 进程组，按连续 expert ID 分配本地专家参数。每个 rank 计算全局 top-k 路由，执行本地专家，用 EP 组 all-reduce 汇总加权输出，再加 shared expert。GGUF loader 支持 BF16、F16、F32 和 MXFP4 张量，恢复 GDN 权重布局，并在加载时将本地 MXFP4 专家解码为 BF16。配置与 tokenizer 来源可以单独指定。 |
+| 当前结果 | WSL Triton 环境整套回归为 **223 passed、28 skipped**。新增测试覆盖 EP=2 专家分片、全局专家校验、模拟跨 rank 输出合并与合成 GGUF 加载。`compileall` 与 `git diff --check` 通过。 |
+| 风险与阻塞 | EP>1 的运行配置为 TP=1、eager 和同步调度。各 rank 仍用本卡容量独立分配 KV block。目标 35B 完整 GGUF 的加载、真实 NCCL 多卡推理和性能待租卡验证。 |
+| 下一步 | 租卡前重跑 EP=1 eager 基线，补双进程 Gloo 前向测试、跨 rank KV 容量协调、worker 退出与超时处理，并准备自动对照脚本。租卡后按 B1、B4、连续请求验证 logits、生成 token 和状态回收，再比较各 rank 的权重与峰值显存、TTFT、TPOT、吞吐和通信耗时。 |
+
+基线记录、实现与启动命令见 [单卡对照](docs/ep-single-gpu-baseline.md) 和 [EP 与 GGUF 适配](docs/ep-parallel-topology.md)。

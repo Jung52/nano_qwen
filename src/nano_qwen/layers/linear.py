@@ -1,8 +1,13 @@
 import torch
 from torch import nn
-import torch.distributed as dist
 
 from nano_qwen.quantization import QuantizationConfig, UnquantizedLinearMethod
+from nano_qwen.utils.parallel_state import (
+    all_reduce_tensor_parallel,
+    get_tensor_parallel_group,
+    get_tensor_parallel_rank,
+    get_tensor_parallel_size,
+)
 
 
 def divide(numerator, denominator):
@@ -24,8 +29,9 @@ class LinearBase(nn.Module):
     ):
         super().__init__()
         self.tp_dim = tp_dim
-        self.tp_rank = dist.get_rank()
-        self.tp_size = dist.get_world_size()
+        self.tp_rank = get_tensor_parallel_rank()
+        self.tp_size = get_tensor_parallel_size()
+        self.tp_group = get_tensor_parallel_group()
         self.input_size = input_size
         self.output_size = output_size
         self._compute_dtype = torch.get_default_dtype()
@@ -82,7 +88,7 @@ class ColumnParallelLinear(LinearBase):
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
     ):
-        tp_size = dist.get_world_size()
+        tp_size = get_tensor_parallel_size()
         super().__init__(input_size, divide(output_size, tp_size), bias, 0,
                          quant_config=quant_config, prefix=prefix)
 
@@ -134,7 +140,7 @@ class QKVParallelLinear(ColumnParallelLinear):
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
     ):
-        tp_size = dist.get_world_size()
+        tp_size = get_tensor_parallel_size()
         total_num_kv_heads = total_num_kv_heads or total_num_heads
         self.head_size = head_size
         self.num_heads = divide(total_num_heads, tp_size)
@@ -171,7 +177,7 @@ class RowParallelLinear(LinearBase):
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
     ):
-        tp_size = dist.get_world_size()
+        tp_size = get_tensor_parallel_size()
         super().__init__(divide(input_size, tp_size), output_size, bias, 1,
                          quant_config=quant_config, prefix=prefix)
 
@@ -188,5 +194,5 @@ class RowParallelLinear(LinearBase):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         y = self.quant_method.apply(self, x, self.bias if self.tp_rank == 0 else None)
         if self.tp_size > 1:
-            dist.all_reduce(y)
+            all_reduce_tensor_parallel(y)
         return y

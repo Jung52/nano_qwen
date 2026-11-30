@@ -14,13 +14,26 @@ from time import perf_counter
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="nano_qwen: interactive streaming chat")
-    parser.add_argument("--model", required=True, help="Local BF16 or converted FP8 checkpoint")
+    parser.add_argument(
+        "--model", required=True,
+        help="Local checkpoint directory or a Qwen3.5 MoE GGUF file",
+    )
+    parser.add_argument(
+        "--config-model",
+        help="HF model ID or directory for GGUF config, defaults to the Qwen3.5-35B-A3B source",
+    )
+    parser.add_argument(
+        "--tokenizer",
+        help="HF model ID or directory for the tokenizer, defaults to --config-model",
+    )
     parser.add_argument("--prompt", help="Generate once and exit; omit for interactive chat")
     parser.add_argument("--system-prompt", default=None)
     parser.add_argument("--max-tokens", type=int, default=512)
     parser.add_argument("--max-model-len", type=int, default=4096)
     parser.add_argument("--max-num-batched-tokens", type=int, default=1024)
     parser.add_argument("--gpu-memory-utilization", type=float, default=0.9)
+    parser.add_argument("--expert-parallel-size", type=int, default=1,
+                        help="Number of expert-parallel workers")
     parser.add_argument("--temperature", type=float, default=0.0,
                         help="0 selects the engine's deterministic greedy path")
     parser.add_argument("--async-scheduling", action=argparse.BooleanOptionalAction,
@@ -54,7 +67,11 @@ def _validate_args(parser: argparse.ArgumentParser, args: argparse.Namespace) ->
         parser.error("--profile-steps must be >= 0")
     if args.raw and args.prompt is None:
         parser.error("--raw requires --prompt")
-    if not Path(args.model).is_dir():
+    model_path = Path(args.model)
+    if model_path.suffix.lower() == ".gguf":
+        if not model_path.is_file():
+            parser.error(f"GGUF model file does not exist: {args.model}")
+    elif not model_path.is_dir():
         parser.error(f"Model directory does not exist: {args.model}")
 
 
@@ -185,7 +202,9 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Loading {args.model} ...", file=sys.stderr, flush=True)
         with torch.inference_mode():
             engine = engine_type(
-                args.model, tensor_parallel_size=1, max_num_seqs=1,
+                args.model, tensor_parallel_size=1,
+                expert_parallel_size=args.expert_parallel_size, max_num_seqs=1,
+                config_model=args.config_model, tokenizer=args.tokenizer,
                 max_model_len=args.max_model_len,
                 max_num_batched_tokens=args.max_num_batched_tokens,
                 gpu_memory_utilization=args.gpu_memory_utilization,
